@@ -15,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +32,10 @@ A_DNS, A_HTTP = 15301, 18090
 B_DNS, B_HTTP = 15302, 18091
 BLACKHOLE = "127.0.0.1:1"
 UPSTREAM_TIMEOUT = 1.5
+
+# Fresh durable-state directory per run, so the suite starts from the bundled
+# initial rules exactly like a first boot on an empty volume.
+STATE_DIR = tempfile.mkdtemp(prefix="dns-forwarder-state-")
 
 PASSED: list[str] = []
 FAILED: list[str] = []
@@ -169,7 +174,8 @@ def start_processes() -> list[subprocess.Popen]:
                        "HTTP_PORT": str(HTTP_PORT),
                        "UPSTREAM_TIMEOUT": str(UPSTREAM_TIMEOUT),
                        "DEFAULT_UPSTREAM": f"127.0.0.1:{A_DNS}",
-                       "RULES_FILE": str(ROOT / "config/initial-rules-local.json")},
+                       "RULES_FILE": str(ROOT / "config/initial-rules-local.json"),
+                       "STATE_DIR": STATE_DIR},
         stdout=open("/tmp/forwarder.log", "w"),
         stderr=subprocess.STDOUT,
     ))

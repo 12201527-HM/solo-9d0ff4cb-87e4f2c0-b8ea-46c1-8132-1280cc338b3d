@@ -7,13 +7,21 @@ Single event loop hosts three things:
   the current rule set;
 * the FastAPI app (see :mod:`dns_forwarder.api`) that mutates the rule set.
 
-Rule changes are applied synchronously by the API call and immediately:
+Durability model
+----------------
+The last effective rule set and every still-valid cache entry live in a JSON
+document on the data volume (see :mod:`dns_forwarder.persistence`). Every
+mutation follows the same order while holding the rule-store lock:
 
-1. cache entries whose name now points at a *different* upstream are evicted
-   (entries whose upstream did not change keep their original expiry);
-2. every in-flight query whose name changed upstream has its current attempt
-   cancelled (the socket is closed, so a late reply from the old upstream can
-   never reach the client) and a fresh attempt is sent to the new upstream.
+1. stage the new rules / compute the cache keys that must be evicted (no
+   visible side effect yet);
+2. synchronously write rules + post-change cache atomically to disk;
+3. only on success, publish the rules, evict the moved cache entries and
+   redispatch in-flight queries.
+
+A write failure therefore leaves rules, cache and in-flight forwarding
+exactly as they were and the API reports an error. When an upstream reply
+cannot be persisted it is still returned to the client, but it is not cached.
 """
 from __future__ import annotations
 
@@ -27,9 +35,14 @@ from dnslib import DNSRecord, EDNS0, QTYPE, RCODE
 
 from .cache import DNSCache
 from .inflight import InflightQuery, InflightRegistry
+from .persistence import PersistenceError, StateStore
 from .rules import RuleDiff, RuleStore
 
 log = logging.getLogger("dns_forwarder")
+
+# Sentinel returned by the reply finalizer when the answering upstream is no
+# longer the one selected by the current rules: the attempt loop re-dispatches.
+REDISPATCH = object()
 
 
 @dataclass
@@ -42,6 +55,7 @@ class Stats:
     stale_replies_discarded: int = 0
     servfail_responses: int = 0
     upstream_timeouts: int = 0
+    persistence_failures: int = 0
 
 
 class _OneShotUDP(asyncio.DatagramProtocol):
@@ -68,11 +82,14 @@ class DNSForwarder:
     def __init__(
         self,
         rules: RuleStore,
+        state_store: StateStore,
         *,
+        cache: DNSCache | None = None,
         upstream_timeout: float = 2.0,
     ) -> None:
         self.rules = rules
-        self.cache = DNSCache()
+        self.state_store = state_store
+        self.cache = cache if cache is not None else DNSCache()
         self.inflight = InflightRegistry()
         self.upstream_timeout = upstream_timeout
         self.stats = Stats()
@@ -170,19 +187,12 @@ class DNSForwarder:
                     self._send_error(request, RCODE.SERVFAIL, query.client_addr)
                     return
 
-                # Defence in depth: even if the reply arrived just before the
-                # cancel landed, make sure the upstream that answered is still
-                # the one the current rules select. Otherwise drop it and
-                # re-dispatch; this is the "late reply from the old upstream"
-                # path.
-                current = self.rules.matcher()
-                if current.match(query.qname) != upstream:
-                    self.stats.stale_replies_discarded += 1
-                    log.debug("query#%d stale reply from %s discarded",
-                              query.id, upstream)
+                result = await self._finalize_reply(query, request, reply, upstream)
+                if result is REDISPATCH:
+                    # The rules moved this name while the reply was in flight;
+                    # the reply has been dropped and a fresh attempt is made
+                    # against the currently selected upstream.
                     continue
-
-                self._finalize_reply(query, request, reply, upstream)
                 return
         finally:
             self.inflight.remove(query.id)
@@ -231,24 +241,57 @@ class DNSForwarder:
         finally:
             transport.close()
 
-    def _finalize_reply(
+    async def _finalize_reply(
         self,
         query: InflightQuery,
         request: DNSRecord,
         reply: DNSRecord,
         upstream: str,
-    ) -> None:
-        entry = self.cache.store(reply, upstream)
-        if entry is not None:
-            self._send_cached(entry, request.header.id, query.client_addr)
-        else:
+    ):
+        """Cache (durable first) and return the upstream reply.
+
+        Non-cacheable replies are forwarded as-is. Cacheable replies are
+        written to the data volume *before* entering the in-memory cache; if
+        that write fails the client still gets the answer but nothing is
+        cached, exactly as required. A rule change landing while the reply was
+        in flight is detected under the rule lock and causes a re-dispatch.
+        """
+        entry = self.cache.build_entry(reply, upstream)
+        if entry is None:
             reply.header.id = request.header.id
             self._send(reply.pack(), query.client_addr)
+            return None
+
+        async with self.rules.lock:
+            # Re-check under the lock: another management call may have moved
+            # this name between the reply arriving and us taking the lock.
+            if self.rules.matcher().match(query.qname) != upstream:
+                self.stats.stale_replies_discarded += 1
+                log.debug("query#%d stale reply from %s discarded at finalize",
+                          query.id, upstream)
+                return REDISPATCH
+
+            # Only reached on a cache miss, so the key is currently absent;
+            # on a failed write removing it restores the previous cache.
+            self.cache.put(entry)
+            try:
+                self.state_store.write(self.rules.to_ruleset(), self.cache)
+            except PersistenceError as exc:
+                self.cache.evict([(entry.qname, entry.qtype)])
+                self.stats.persistence_failures += 1
+                log.error("query#%d reply for %s not cached: %r",
+                          query.id, query.qname, exc)
+                reply.header.id = request.header.id
+                self._send(reply.pack(), query.client_addr)
+                return None
+        self._send_cached(entry, request.header.id, query.client_addr)
+        return None
 
     # ------------------------------------------------------------ responses
     def _send_cached(self, entry, query_id: int, addr: tuple[str, int]) -> None:
         record = DNSRecord.parse(entry.raw)
-        elapsed = time.monotonic() - entry.stored_at
+        # Wall clock: downtime is part of the elapsed time and shrinks the TTL.
+        elapsed = time.time() - entry.stored_at
         for section in (record.rr, record.auth, record.ar):
             for rr in section:
                 # EDNS OPT records carry extended rcode/version in the TTL
@@ -265,14 +308,20 @@ class DNSForwarder:
         self._send(reply.pack(), addr)
 
     # --------------------------------------------------------- rule changes
-    def apply_diff(self, diff: RuleDiff) -> dict:
-        """Apply a rule diff: evict moved cache entries, redispatch inflight.
-
-        Runs entirely inside the rule store lock, so the HTTP call returns
-        only once the new rules are live. It never waits on upstream answers.
-        """
+    def preview_rule_change(self, diff: RuleDiff) -> list[tuple[str, int]]:
+        """Cache keys that the new rules would evict (no mutation)."""
         before = self.cache.snapshot_upstreams()
-        evicted = self.cache.invalidate_moved(before, diff.new.match)
+        return self.cache.moved_keys(before, diff.new.match)
+
+    def commit_rule_change(
+        self, diff: RuleDiff, moved_keys: list[tuple[str, int]]
+    ) -> dict:
+        """Apply an already-persisted rule change: evict, then redispatch.
+
+        Runs inside the rule store lock, so the HTTP call returns only once
+        the new rules are live. It never waits on upstream answers.
+        """
+        evicted = self.cache.evict(moved_keys)
 
         redispatched = 0
         for query in self.inflight.all():
@@ -291,6 +340,20 @@ class DNSForwarder:
         )
         return {"version": diff.version, "cache_evicted": evicted,
                 "inflight_redispatched": redispatched}
+
+    # ------------------------------------------------------------- flushing
+    def flush_cache_durable(self) -> int:
+        """Persist an empty cache, then clear the in-memory one.
+
+        Caller must hold the rule lock. A write failure raises
+        :class:`PersistenceError` and leaves the cache untouched.
+        """
+        live = self.cache.all_entries()
+        self.state_store.write(
+            self.rules.to_ruleset(), self.cache,
+            exclude_keys={(e.qname, e.qtype) for e in live},
+        )
+        return self.cache.flush()
 
     async def shutdown(self) -> None:
         for query in self.inflight.all():

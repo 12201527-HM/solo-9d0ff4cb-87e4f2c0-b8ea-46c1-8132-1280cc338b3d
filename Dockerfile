@@ -11,6 +11,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY dns_forwarder /app/dns_forwarder
 COPY mock_upstream /app/mock_upstream
 
+# Durable state (rules + cache) lives here; docker-compose mounts a named
+# volume so the document survives container recreation and forced restarts.
+RUN mkdir -p /data
+
 # Role is selected by the compose command:
 #   dns_forwarder.main      -> forwarding service (UDP 5300 + HTTP 8080)
 #   mock_upstream.server    -> configurable mock upstream (UDP 5353 + HTTP 809x)

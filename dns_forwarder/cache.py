@@ -12,6 +12,11 @@ Caching policy (deliberately narrow, per the service specification):
 Each entry remembers the upstream that produced it. A rule change only evicts
 entries whose upstream *changed*; entries still served by the same upstream
 keep their original expiry.
+
+Timekeeping uses the wall clock (``time.time``) rather than a monotonic clock
+on purpose: ``stored_at`` / ``expires_at`` are persisted to the data volume,
+and time while the process or container is down must count against the TTL.
+On restart an entry whose wall-clock deadline has passed is simply dead.
 """
 from __future__ import annotations
 
@@ -30,17 +35,18 @@ class CacheEntry:
     raw: bytes
     rcode: int
     negative: bool
-    stored_at: float          # time.monotonic() reference
+    stored_at: float          # wall-clock reference (time.time())
     ttl: int                  # effective caching TTL in seconds
-    expires_at: float         # time.monotonic() deadline
+    expires_at: float         # wall-clock deadline (time.time())
 
     def alive(self, now: float) -> bool:
         return now < self.expires_at
 
 
 class DNSCache:
-    def __init__(self) -> None:
+    def __init__(self, *, clock=time.time) -> None:
         self._entries: dict[tuple[str, int], CacheEntry] = {}
+        self._clock = clock
 
     @staticmethod
     def _key(record: DNSRecord) -> tuple[str, int]:
@@ -48,18 +54,26 @@ class DNSCache:
         return str(q.qname).lower(), getattr(q.qtype, "qtype", q.qtype)
 
     def get(self, qname: str, qtype: int, now: float | None = None) -> CacheEntry | None:
-        now = time.monotonic() if now is None else now
-        entry = self._entries.get((qname.lower(), qtype))
+        now = self._clock() if now is None else now
+        key = (qname.lower(), qtype)
+        entry = self._entries.get(key)
         if entry is None:
             return None
         if not entry.alive(now):
-            self._entries.pop((qname.lower(), qtype), None)
+            self._entries.pop(key, None)
             return None
         return entry
 
-    def store(self, reply: DNSRecord, upstream: str, now: float | None = None) -> CacheEntry | None:
-        """Store a reply if it matches the caching policy; return the entry."""
-        now = time.monotonic() if now is None else now
+    # ------------------------------------------------------------- building
+    def build_entry(
+        self, reply: DNSRecord, upstream: str, now: float | None = None
+    ) -> CacheEntry | None:
+        """Build a cache entry from a reply per the caching policy.
+
+        Does not mutate the cache: the caller persists the new state first and
+        only then calls :meth:`put`, so a failed write keeps the old cache.
+        """
+        now = self._clock() if now is None else now
         if not reply.questions:
             return None
         qname, qtype = self._key(reply)
@@ -82,7 +96,7 @@ class DNSCache:
         if ttl <= 0:
             return None
 
-        entry = CacheEntry(
+        return CacheEntry(
             qname=qname,
             qtype=qtype,
             upstream=upstream,
@@ -93,8 +107,20 @@ class DNSCache:
             ttl=ttl,
             expires_at=now + ttl,
         )
-        self._entries[(qname, qtype)] = entry
+
+    def put(self, entry: CacheEntry) -> None:
+        """Commit an entry previously built with :meth:`build_entry`."""
+        self._entries[(entry.qname, entry.qtype)] = entry
+
+    def store(self, reply: DNSRecord, upstream: str, now: float | None = None) -> CacheEntry | None:
+        entry = self.build_entry(reply, upstream, now=now)
+        if entry is not None:
+            self.put(entry)
         return entry
+
+    def restore_entry(self, entry: CacheEntry) -> None:
+        """Insert an entry loaded from durable state (already validated)."""
+        self._entries[(entry.qname, entry.qtype)] = entry
 
     @staticmethod
     def _find_soa(reply: DNSRecord) -> RR | None:
@@ -103,19 +129,26 @@ class DNSCache:
                 return rr
         return None
 
-    def invalidate_moved(self, old_upstream: dict[tuple[str, int], str], new_match) -> int:
-        """Evict entries whose matched upstream differs under the new rules.
-
-        ``old_upstream`` maps each cached key to the upstream that produced it
-        (i.e. the old match). ``new_match`` is a callable qname -> upstream key.
-        """
-        removed = 0
+    # --------------------------------------------------------- invalidation
+    def moved_keys(self, old_upstream: dict[tuple[str, int], str], new_match) -> list[tuple[str, int]]:
+        """Keys whose producing upstream differs from the new rule match."""
+        moved: list[tuple[str, int]] = []
         for key in list(self._entries):
             qname, _qtype = key
             if old_upstream.get(key) != new_match(qname):
-                self._entries.pop(key, None)
+                moved.append(key)
+        return moved
+
+    def evict(self, keys) -> int:
+        removed = 0
+        for key in keys:
+            if self._entries.pop(key, None) is not None:
                 removed += 1
         return removed
+
+    def invalidate_moved(self, old_upstream: dict[tuple[str, int], str], new_match) -> int:
+        """Evict entries whose matched upstream differs under the new rules."""
+        return self.evict(self.moved_keys(old_upstream, new_match))
 
     def snapshot_upstreams(self) -> dict[tuple[str, int], str]:
         return {key: entry.upstream for key, entry in self._entries.items()}
@@ -126,9 +159,14 @@ class DNSCache:
         return count
 
     def entries(self) -> list[CacheEntry]:
-        now = time.monotonic()
+        now = self._clock()
+        return [e for e in self._entries.values() if e.alive(now)]
+
+    def all_entries(self, now: float | None = None) -> list[CacheEntry]:
+        """All currently alive entries, used when persisting state."""
+        now = self._clock() if now is None else now
         return [e for e in self._entries.values() if e.alive(now)]
 
     def __len__(self) -> int:
-        now = time.monotonic()
+        now = self._clock()
         return sum(1 for e in self._entries.values() if e.alive(now))
